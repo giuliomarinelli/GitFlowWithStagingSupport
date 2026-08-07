@@ -1,0 +1,9 @@
+@echo off
+setlocal
+where pwsh >nul 2>nul
+if %ERRORLEVEL%==0 (
+  pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" -Install %*
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" -Install %*
+)
+exit /b %ERRORLEVEL%
