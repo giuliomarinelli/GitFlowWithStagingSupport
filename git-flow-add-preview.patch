@@ -1,0 +1,494 @@
+diff --git a/cmd/add.go b/cmd/add.go
+new file mode 100644
+index 0000000..7da40a3
+--- /dev/null
++++ b/cmd/add.go
+@@ -0,0 +1,132 @@
++package cmd
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/gittower/git-flow-next/internal/config"
++	flowerrors "github.com/gittower/git-flow-next/internal/errors"
++	"github.com/gittower/git-flow-next/internal/git"
++	"github.com/spf13/cobra"
++)
++
++const previewBranchName = "preview"
++
++func init() {
++	addCmd := &cobra.Command{
++		Use:   "add",
++		Short: "Add the current workflow branch to another long-lived branch",
++		Run: func(cmd *cobra.Command, args []string) {
++			_ = cmd.Help()
++		},
++	}
++
++	previewCmd := &cobra.Command{
++		Use:   "preview",
++		Short: "Promote the current release branch to preview",
++		Long: `Promote the current release branch to the long-lived preview branch.
++
++If preview does not exist yet, it is created from the current release and the
++command immediately returns to the release branch. Otherwise, the release is
++merged into preview. Any merge conflict is resolved automatically in favor of
++the incoming release branch. No branch is deleted and nothing is pushed.`,
++		Args: cobra.NoArgs,
++		RunE: func(cmd *cobra.Command, args []string) error {
++			return executeAddPreview(mustOpenRepo())
++		},
++	}
++
++	addCmd.AddCommand(previewCmd)
++	rootCmd.AddCommand(addCmd)
++}
++
++func executeAddPreview(repo *git.Repo) (resultErr error) {
++	initialized, err := config.IsInitialized(repo)
++	if err != nil {
++		return &flowerrors.GitError{Operation: "check if git-flow is initialized", Err: err}
++	}
++	if !initialized {
++		return &flowerrors.NotInitializedError{}
++	}
++
++	cfg, err := config.Load(repo)
++	if err != nil {
++		return &flowerrors.GitError{Operation: "load configuration", Err: err}
++	}
++
++	releaseConfig, ok := cfg.Branches["release"]
++	if !ok || releaseConfig.Type != string(config.BranchTypeTopic) || releaseConfig.Prefix == "" {
++		return fmt.Errorf("git-flow release branch configuration is missing or invalid")
++	}
++
++	currentBranch, err := repo.GetCurrentBranch()
++	if err != nil {
++		return &flowerrors.GitError{Operation: "get current branch", Err: err}
++	}
++	if !strings.HasPrefix(currentBranch, releaseConfig.Prefix) || currentBranch == releaseConfig.Prefix {
++		return fmt.Errorf(
++			"git flow add preview must be run from a release branch matching %q; current branch is %q",
++			releaseConfig.Prefix+"*",
++			currentBranch,
++		)
++	}
++
++	clean, err := repo.IsWorkingTreeClean()
++	if err != nil {
++		return &flowerrors.GitError{Operation: "check working tree", Err: err}
++	}
++	if !clean {
++		return fmt.Errorf("working tree is not clean; commit or discard all staged, unstaged, and untracked changes first")
++	}
++
++	if repo.IsGitMergeInProgress() {
++		return fmt.Errorf("a git merge is already in progress")
++	}
++	if repo.IsGitRebaseInProgress() {
++		return fmt.Errorf("a git rebase is already in progress")
++	}
++
++	originalBranch := currentBranch
++	switchedAway := false
++	defer func() {
++		if !switchedAway {
++			return
++		}
++		if restoreErr := repo.Checkout(originalBranch); restoreErr != nil {
++			if resultErr == nil {
++				resultErr = fmt.Errorf("operation completed but failed to return to %q: %w", originalBranch, restoreErr)
++				return
++			}
++			resultErr = fmt.Errorf("%w; additionally failed to return to %q: %v", resultErr, originalBranch, restoreErr)
++		}
++	}()
++
++	if err := repo.BranchExists(previewBranchName); err != nil {
++		fmt.Printf("Creating '%s' from '%s'...\n", previewBranchName, originalBranch)
++		if err := repo.CreateBranch(previewBranchName, originalBranch); err != nil {
++			return &flowerrors.GitError{Operation: "create preview branch", Err: err}
++		}
++		switchedAway = true
++		fmt.Printf("Created '%s' at the current release commit.\n", previewBranchName)
++		return nil
++	}
++
++	if err := repo.Checkout(previewBranchName); err != nil {
++		return &flowerrors.GitError{Operation: "checkout preview branch", Err: err}
++	}
++	switchedAway = true
++
++	mergeMessage := fmt.Sprintf("Merge %s into %s", originalBranch, previewBranchName)
++	fmt.Printf("Merging '%s' into '%s'...\n", originalBranch, previewBranchName)
++	if err := repo.MergePreferTheirs(originalBranch, mergeMessage); err != nil {
++		if repo.IsGitMergeInProgress() {
++			if abortErr := repo.MergeAbort(); abortErr != nil {
++				return fmt.Errorf("%w; additionally failed to abort merge: %v", err, abortErr)
++			}
++		}
++		return err
++	}
++
++	fmt.Printf("'%s' now contains '%s'.\n", previewBranchName, originalBranch)
++	return nil
++}
+diff --git a/internal/git/preview.go b/internal/git/preview.go
+new file mode 100644
+index 0000000..5e5111c
+--- /dev/null
++++ b/internal/git/preview.go
+@@ -0,0 +1,134 @@
++package git
++
++import (
++	"bytes"
++	"fmt"
++	"sort"
++	"strings"
++)
++
++// IsWorkingTreeClean reports whether the repository has no staged, unstaged,
++// or untracked changes.
++func (r *Repo) IsWorkingTreeClean() (bool, error) {
++	output, err := r.gitCmd("status", "--porcelain", "--untracked-files=normal").Output()
++	if err != nil {
++		return false, fmt.Errorf("failed to inspect working tree: %w", err)
++	}
++	return len(output) == 0, nil
++}
++
++// MergePreferTheirs merges branchName into the current branch and makes the
++// incoming branch authoritative whenever conflicts occur.
++//
++// Git's -X theirs resolves ordinary conflicting hunks in favor of branchName.
++// Some structural conflicts can remain (for example modify/delete conflicts),
++// so unresolved index entries are handled explicitly afterwards:
++//   - if stage 3 exists, the incoming branch version is checked out and staged;
++//   - if stage 3 does not exist, the incoming branch deleted the path, so the
++//     path is removed from the merge result.
++func (r *Repo) MergePreferTheirs(branchName, message string) error {
++	args := []string{"merge", "--no-ff", "-X", "theirs", "-m", message, branchName}
++	output, err := r.gitCmd(args...).CombinedOutput()
++	if err == nil {
++		return nil
++	}
++
++	if !r.HasConflicts() {
++		return fmt.Errorf(
++			"failed to merge branch '%s': %s",
++			branchName,
++			strings.TrimSpace(string(output)),
++		)
++	}
++
++	if err := r.resolveConflictsWithTheirs(); err != nil {
++		return fmt.Errorf("failed to resolve conflicts in favor of '%s': %w", branchName, err)
++	}
++	if r.HasConflicts() {
++		return fmt.Errorf("merge of '%s' still has unresolved conflicts", branchName)
++	}
++
++	if err := r.Commit(message, false); err != nil {
++		return fmt.Errorf("failed to complete merge of '%s': %w", branchName, err)
++	}
++	return nil
++}
++
++type unmergedPathState struct {
++	hasStage3 bool
++}
++
++func (r *Repo) resolveConflictsWithTheirs() error {
++	output, err := r.gitCmd("ls-files", "--unmerged", "-z").Output()
++	if err != nil {
++		return fmt.Errorf("failed to list unresolved paths: %w", err)
++	}
++
++	paths := make(map[string]*unmergedPathState)
++	for _, record := range bytes.Split(output, []byte{0}) {
++		if len(record) == 0 {
++			continue
++		}
++
++		tab := bytes.IndexByte(record, '\t')
++		if tab < 0 {
++			return fmt.Errorf("unexpected unmerged index record: %q", string(record))
++		}
++
++		metadata := strings.Fields(string(record[:tab]))
++		if len(metadata) != 3 {
++			return fmt.Errorf("unexpected unmerged index metadata: %q", string(record[:tab]))
++		}
++
++		path := string(record[tab+1:])
++		state, ok := paths[path]
++		if !ok {
++			state = &unmergedPathState{}
++			paths[path] = state
++		}
++		if metadata[2] == "3" {
++			state.hasStage3 = true
++		}
++	}
++
++	names := make([]string, 0, len(paths))
++	for path := range paths {
++		names = append(names, path)
++	}
++	sort.Strings(names)
++
++	for _, path := range names {
++		state := paths[path]
++		if state.hasStage3 {
++			checkoutOutput, checkoutErr := r.gitCmd("checkout", "--theirs", "--", path).CombinedOutput()
++			if checkoutErr != nil {
++				return fmt.Errorf(
++					"failed to accept incoming version of %q: %s",
++					path,
++					strings.TrimSpace(string(checkoutOutput)),
++				)
++			}
++
++			addOutput, addErr := r.gitCmd("add", "--", path).CombinedOutput()
++			if addErr != nil {
++				return fmt.Errorf(
++					"failed to stage incoming version of %q: %s",
++					path,
++					strings.TrimSpace(string(addOutput)),
++				)
++			}
++			continue
++		}
++
++		removeOutput, removeErr := r.gitCmd("rm", "-f", "--ignore-unmatch", "--", path).CombinedOutput()
++		if removeErr != nil {
++			return fmt.Errorf(
++				"failed to accept incoming deletion of %q: %s",
++				path,
++				strings.TrimSpace(string(removeOutput)),
++			)
++		}
++	}
++
++	return nil
++}
+diff --git a/test/cmd/add_preview_test.go b/test/cmd/add_preview_test.go
+new file mode 100644
+index 0000000..f2420ca
+--- /dev/null
++++ b/test/cmd/add_preview_test.go
+@@ -0,0 +1,210 @@
++package cmd_test
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/gittower/git-flow-next/test/testutil"
++)
++
++func startRelease(t *testing.T, dir, version string) string {
++	t.Helper()
++	output, err := testutil.RunGitFlow(t, dir, "init", "--defaults")
++	if err != nil {
++		t.Fatalf("git flow init failed: %v\n%s", err, output)
++	}
++	output, err = testutil.RunGitFlow(t, dir, "release", "start", version)
++	if err != nil {
++		t.Fatalf("git flow release start failed: %v\n%s", err, output)
++	}
++	return "release/" + version
++}
++
++func commitFile(t *testing.T, dir, path, content, message string) {
++	t.Helper()
++	fullPath := filepath.Join(dir, path)
++	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if output, err := testutil.RunGit(t, dir, "add", "--", path); err != nil {
++		t.Fatalf("git add failed: %v\n%s", err, output)
++	}
++	if output, err := testutil.RunGit(t, dir, "commit", "-m", message); err != nil {
++		t.Fatalf("git commit failed: %v\n%s", err, output)
++	}
++}
++
++func TestAddPreviewCreatesBranchAndReturnsToRelease(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	release := startRelease(t, dir, "1.0.0")
++	releaseSHA, err := testutil.RunGit(t, dir, "rev-parse", release)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	output, err := testutil.RunGitFlow(t, dir, "add", "preview")
++	if err != nil {
++		t.Fatalf("git flow add preview failed: %v\n%s", err, output)
++	}
++	if got := testutil.GetCurrentBranch(t, dir); got != release {
++		t.Fatalf("expected to return to %s, got %s", release, got)
++	}
++
++	previewSHA, err := testutil.RunGit(t, dir, "rev-parse", "preview")
++	if err != nil {
++		t.Fatalf("preview branch was not created: %v", err)
++	}
++	if strings.TrimSpace(previewSHA) != strings.TrimSpace(releaseSHA) {
++		t.Fatalf("preview should start at release commit: preview=%s release=%s", previewSHA, releaseSHA)
++	}
++}
++
++func TestAddPreviewRejectsDirtyWorkingTree(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	release := startRelease(t, dir, "1.0.0")
++	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("dirty\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	output, err := testutil.RunGitFlow(t, dir, "add", "preview")
++	if err == nil {
++		t.Fatalf("expected dirty working tree to be rejected\n%s", output)
++	}
++	if got := testutil.GetCurrentBranch(t, dir); got != release {
++		t.Fatalf("expected to remain on %s, got %s", release, got)
++	}
++	if _, branchErr := testutil.RunGit(t, dir, "rev-parse", "--verify", "refs/heads/preview"); branchErr == nil {
++		t.Fatal("preview branch must not be created when the working tree is dirty")
++	}
++}
++
++func TestAddPreviewRejectsNonReleaseBranch(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	output, err := testutil.RunGitFlow(t, dir, "init", "--defaults")
++	if err != nil {
++		t.Fatalf("git flow init failed: %v\n%s", err, output)
++	}
++
++	output, err = testutil.RunGitFlow(t, dir, "add", "preview")
++	if err == nil {
++		t.Fatalf("expected non-release branch to be rejected\n%s", output)
++	}
++}
++
++func TestAddPreviewMergesReleaseAndReturnsToRelease(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	release := startRelease(t, dir, "1.0.0")
++	if output, err := testutil.RunGitFlow(t, dir, "add", "preview"); err != nil {
++		t.Fatalf("initial preview creation failed: %v\n%s", err, output)
++	}
++
++	commitFile(t, dir, "release-only.txt", "from release\n", "release change")
++	output, err := testutil.RunGitFlow(t, dir, "add", "preview")
++	if err != nil {
++		t.Fatalf("preview merge failed: %v\n%s", err, output)
++	}
++	if got := testutil.GetCurrentBranch(t, dir); got != release {
++		t.Fatalf("expected to return to %s, got %s", release, got)
++	}
++
++	content, err := testutil.RunGit(t, dir, "show", "preview:release-only.txt")
++	if err != nil {
++		t.Fatalf("expected release file on preview: %v", err)
++	}
++	if content != "from release\n" {
++		t.Fatalf("unexpected preview content: %q", content)
++	}
++}
++
++func TestAddPreviewResolvesContentConflictInFavorOfRelease(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	release := startRelease(t, dir, "1.0.0")
++	commitFile(t, dir, "conflict.txt", "base\n", "add conflict fixture")
++	if output, err := testutil.RunGitFlow(t, dir, "add", "preview"); err != nil {
++		t.Fatalf("initial preview creation failed: %v\n%s", err, output)
++	}
++
++	commitFile(t, dir, "conflict.txt", "release wins\n", "release edit")
++	if output, err := testutil.RunGit(t, dir, "checkout", "preview"); err != nil {
++		t.Fatalf("checkout preview failed: %v\n%s", err, output)
++	}
++	commitFile(t, dir, "conflict.txt", "preview loses\n", "preview edit")
++	if output, err := testutil.RunGit(t, dir, "checkout", release); err != nil {
++		t.Fatalf("checkout release failed: %v\n%s", err, output)
++	}
++
++	output, err := testutil.RunGitFlow(t, dir, "add", "preview")
++	if err != nil {
++		t.Fatalf("conflicting preview merge failed: %v\n%s", err, output)
++	}
++	if got := testutil.GetCurrentBranch(t, dir); got != release {
++		t.Fatalf("expected to return to %s, got %s", release, got)
++	}
++
++	content, err := testutil.RunGit(t, dir, "show", "preview:conflict.txt")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if content != "release wins\n" {
++		t.Fatalf("release version should win, got %q", content)
++	}
++}
++
++func TestAddPreviewResolvesIncomingDeletionInFavorOfRelease(t *testing.T) {
++	t.Parallel()
++	dir := testutil.SetupTestRepo(t)
++	defer testutil.CleanupTestRepo(t, dir)
++
++	release := startRelease(t, dir, "1.0.0")
++	commitFile(t, dir, "obsolete.txt", "base\n", "add obsolete fixture")
++	if output, err := testutil.RunGitFlow(t, dir, "add", "preview"); err != nil {
++		t.Fatalf("initial preview creation failed: %v\n%s", err, output)
++	}
++
++	if err := os.Remove(filepath.Join(dir, "obsolete.txt")); err != nil {
++		t.Fatal(err)
++	}
++	if output, err := testutil.RunGit(t, dir, "add", "-A"); err != nil {
++		t.Fatalf("git add -A failed: %v\n%s", err, output)
++	}
++	if output, err := testutil.RunGit(t, dir, "commit", "-m", "release deletes obsolete file"); err != nil {
++		t.Fatalf("release delete commit failed: %v\n%s", err, output)
++	}
++
++	if output, err := testutil.RunGit(t, dir, "checkout", "preview"); err != nil {
++		t.Fatalf("checkout preview failed: %v\n%s", err, output)
++	}
++	commitFile(t, dir, "obsolete.txt", "preview modified\n", "preview modifies obsolete file")
++	if output, err := testutil.RunGit(t, dir, "checkout", release); err != nil {
++		t.Fatalf("checkout release failed: %v\n%s", err, output)
++	}
++
++	output, err := testutil.RunGitFlow(t, dir, "add", "preview")
++	if err != nil {
++		t.Fatalf("delete/modify conflict merge failed: %v\n%s", err, output)
++	}
++
++	if _, err := testutil.RunGit(t, dir, "cat-file", "-e", "preview:obsolete.txt"); err == nil {
++		t.Fatal("obsolete.txt should be deleted on preview because release deletion is authoritative")
++	}
++}
