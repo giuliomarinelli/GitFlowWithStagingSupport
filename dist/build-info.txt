@@ -1,0 +1,8 @@
+repository=https://github.com/gittower/git-flow-next.git
+requested_ref=main
+resolved_ref=2eab51d189f9e1ea745fdd6fccfbfa159c272411
+upstream_commit=2eab51d189f9e1ea745fdd6fccfbfa159c272411
+upstream_commit_date=2026-08-05T16:04:54+02:00
+go_version=go1.23.6
+target=windows/amd64
+patch_sha256=55dda6d461ad066616020fe9d2eae05d56644debabdfdc7caab26459244dacc3
